@@ -1,0 +1,100 @@
+--- a/Common/cpp/reanimated/CSS/events/CSSEventsEmitter.cpp
++++ b/Common/cpp/reanimated/CSS/events/CSSEventsEmitter.cpp
+@@ -51,9 +51,10 @@
+ 
+ CSSEventsEmitter::CSSEventsEmitter(const std::shared_ptr<react::CallInvoker> &jsInvoker) : jsInvoker_(jsInvoker) {}
+ 
+-void CSSEventsEmitter::setEmitFunction(std::shared_ptr<jsi::Function> emitFunction) {
++void CSSEventsEmitter::setEmitFunction(jsi::Runtime &rt, jsi::Function &&emitFunction) {
++  auto wrapper = react::CallbackWrapper::createWeak(std::move(emitFunction), rt, jsInvoker_);
+   std::lock_guard<std::mutex> lock(mutex_);
+-  emitFunction_ = std::move(emitFunction);
++  emitFunction_ = std::move(wrapper);
+ }
+ 
+ void CSSEventsEmitter::invalidate() {
+@@ -67,7 +68,7 @@
+     std::lock_guard<std::mutex> lock(mutex_);
+     // Buffering before the handler is installed, or after it is gone, would
+     // grow `pending_` for events that can never be delivered.
+-    if (!emitFunction_) {
++    if (emitFunction_.expired()) {
+       return;
+     }
+     pending_.push_back(std::move(event));
+@@ -94,12 +95,12 @@
+ 
+ void CSSEventsEmitter::drain(jsi::Runtime &rt) {
+   std::vector<CSSEvent> events;
+-  std::shared_ptr<jsi::Function> emitFunction;
++  std::shared_ptr<react::CallbackWrapper> emitFunction;
+ 
+   {
+     std::lock_guard<std::mutex> lock(mutex_);
+     events.swap(pending_);
+-    emitFunction = emitFunction_;
++    emitFunction = emitFunction_.lock();
+   }
+ 
+   if (events.empty() || !emitFunction) {
+@@ -107,7 +108,7 @@
+   }
+ 
+   // Called unlocked so a callback that synchronously emits again cannot deadlock.
+-  emitFunction->call(rt, eventsToJSIArray(rt, events));
++  emitFunction->callback().call(rt, eventsToJSIArray(rt, events));
+ }
+ 
+ } // namespace reanimated::css
+--- a/Common/cpp/reanimated/CSS/events/CSSEventsEmitter.h
++++ b/Common/cpp/reanimated/CSS/events/CSSEventsEmitter.h
+@@ -4,6 +4,7 @@
+ 
+ #include <ReactCommon/CallInvoker.h>
+ #include <jsi/jsi.h>
++#include <react/bridging/CallbackWrapper.h>
+ 
+ #include <memory>
+ #include <mutex>
+@@ -21,7 +22,7 @@
+  public:
+   explicit CSSEventsEmitter(const std::shared_ptr<facebook::react::CallInvoker> &jsInvoker);
+ 
+-  void setEmitFunction(std::shared_ptr<facebook::jsi::Function> emitFunction);
++  void setEmitFunction(facebook::jsi::Runtime &rt, facebook::jsi::Function &&emitFunction);
+   void invalidate();
+ 
+   void emit(CSSEvent event);
+@@ -30,7 +31,9 @@
+   const std::shared_ptr<facebook::react::CallInvoker> jsInvoker_;
+ 
+   std::mutex mutex_;
+-  std::shared_ptr<facebook::jsi::Function> emitFunction_;
++  // Owned by the RN runtime's LongLivedObjectCollection. The module can be
++  // invalidated after that runtime is gone, so it must never own the function.
++  std::weak_ptr<facebook::react::CallbackWrapper> emitFunction_;
+   std::vector<CSSEvent> pending_;
+ 
+   void scheduleDrain();
+--- a/Common/cpp/reanimated/NativeModules/ReanimatedModuleProxy.cpp
++++ b/Common/cpp/reanimated/NativeModules/ReanimatedModuleProxy.cpp
+@@ -363,8 +363,8 @@
+   // event handler registry and frame callbacks store some JSI values from UI
+   // runtime, so they have to go away before we tear down the runtime
+   eventHandlerRegistry_.reset();
+-  // The emitter holds a function from the RN runtime and is still reachable
+-  // from a frame in flight, so stop it before that runtime goes away.
++  // The emitter is still reachable from a frame in flight, so stop it. The RN
++  // runtime may already be gone here, so this must not release its values.
+   cssEventsEmitter_->invalidate();
+ }
+ 
+@@ -567,7 +567,7 @@
+ }
+ 
+ void ReanimatedModuleProxy::setCSSEventHandler(jsi::Runtime &rt, const jsi::Value &handler) {
+-  cssEventsEmitter_->setEmitFunction(std::make_shared<jsi::Function>(handler.asObject(rt).asFunction(rt)));
++  cssEventsEmitter_->setEmitFunction(rt, handler.asObject(rt).asFunction(rt));
+ }
+ 
+ void ReanimatedModuleProxy::runCSSTransition(
